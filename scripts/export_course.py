@@ -46,8 +46,45 @@ from src.api.emailer import _EMAIL_CSS, _PYGMENTS_CSS, _md_to_html  # noqa: E402
 # size them naturally based on the image's intrinsic dimensions instead.
 _PDF_LATEX_CSS = (
     "img { max-width: 100% !important; height: auto !important; }\n"
+    "div:has(> img:only-child) { text-align: center; }\n"
+    "p img { vertical-align: -3px; }\n"
     'body { font-family: "Microsoft YaHei", sans-serif; }\n'
 )
+
+
+def _clean_pdf_fragment(fragment: str, images: dict[str, bytes]) -> str:
+    import nh3
+
+    def allowed_attribute(tag, name, value):
+        if tag == "img" and name == "src":
+            return value if value.startswith("cid:") and value[4:] in images else None
+        return value
+
+    return nh3.clean(
+        fragment,
+        tags=set("p br hr h1 h2 h3 h4 h5 h6 blockquote pre code strong b em i del "
+                 "sub sup ul ol li table thead tbody tr th td div span a img".split()),
+        attributes={"a": {"href", "title"}, "img": {"src", "alt", "width", "height"},
+                    "div": {"class"}, "span": {"class"}, "ol": {"start"}},
+        url_schemes={"cid", "https", "http", "mailto"},
+        attribute_filter=allowed_attribute,
+    )
+
+
+def _course_pdf(course_title: str, teacher: str, lectures: list[dict]) -> bytes:
+    from weasyprint import HTML
+    from weasyprint.urls import URLFetcher, URLFetcherResponse
+
+    images: dict[str, bytes] = {}
+    html = _build_html(course_title, teacher, lectures, pdf=True, cid_images=images)
+
+    class FormulaImages(URLFetcher):
+        def fetch(self, url, headers=None):
+            if not url.startswith("cid:") or url[4:] not in images:
+                raise ValueError("PDF resources must be generated course formula images")
+            return URLFetcherResponse(url, body=images[url[4:]], headers={"Content-Type": "image/png"})
+
+    return HTML(string=html, url_fetcher=FormulaImages()).write_pdf()
 
 
 def _build_html(course_title: str, teacher: str, lectures: list[dict],
@@ -70,7 +107,10 @@ def _build_html(course_title: str, teacher: str, lectures: list[dict],
             f"<h2>{escape(lec['sub_title'])} "
             f"<small>({escape(lec['date'])})</small></h2>"
         )
-        body_parts.append(_md_to_html(lec["summary"], cid_images=cid_images))
+        fragment = _md_to_html(lec["summary"], cid_images=cid_images)
+        if pdf:
+            fragment = _clean_pdf_fragment(fragment, cid_images or {})
+        body_parts.append(fragment)
         body_parts.append("<hr>")
 
     extra_css = f"\n{_PDF_LATEX_CSS}" if pdf else ""
@@ -277,12 +317,6 @@ def main():
         sys.exit(1)
 
     if args.pdf:
-        try:
-            import weasyprint  # noqa: PLC0415
-        except ImportError:
-            print("weasyprint is required for PDF export. Install it with: pip install weasyprint")
-            sys.exit(1)
-
         # PDF mode: one PDF per course, all PDFs in one email
         attachments: list[tuple[bytes, str]] = []
         titles: list[str] = []
@@ -293,9 +327,8 @@ def main():
             course_title, teacher, lectures = result
             titles.append(course_title)
 
-            html = _build_html(course_title, teacher, lectures, pdf=True)
             print(f"Generating PDF for {course_title}...")
-            pdf_bytes = weasyprint.HTML(string=html).write_pdf()
+            pdf_bytes = _course_pdf(course_title, teacher, lectures)
             filename = f"{_safe_filename(course_title)}_summaries.pdf"
             attachments.append((pdf_bytes, filename))
             print(f"  PDF ready ({len(pdf_bytes)} bytes): {filename}")
