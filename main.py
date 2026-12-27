@@ -1,24 +1,17 @@
-"""iCourse Subscriber — top-level orchestration.
+"""One-off Single Run for calculus (37314) in fall 2026.
 
-The runtime is split across cooperating components — Scheduler (pools +
-resource monitor), Reporter (centralised logging), PPTPipeline, LectureRunner,
-AudioDownloader.  This file does only orchestration:
-
-  1. Build all components.
-  2. Login + enumerate.
-  3. Drive LectureRunner across the queued lectures.
-  4. Email + bookkeeping.
-  5. Shutdown.
-
-Anything more interesting belongs in one of ``src/*`` modules.
+Use only the course's own recordings. Process and send each two-week block
+before starting the next one. The regular cross-course mailer is disabled.
 """
 
+from datetime import date, timedelta
+from pathlib import Path
+import os
 import time
 import traceback
 
 from src.runtime import config
 from src.data.database import Database
-from src.api.emailer import Emailer
 from src.api.icourse import ICourseClient
 from src.pipeline.lecture_runner import LectureRunner
 from src.runtime.reporter import Reporter
@@ -143,7 +136,7 @@ def _enumerate_lectures(client: ICourseClient, db: Database,
                 out.append((course_id, course_title, lecture))
         except Exception:
             reporter.course_enumeration_error(course_id)
-            traceback.print_exc()
+            raise
     return out
 
 
@@ -151,7 +144,7 @@ def _drive_lectures(client: ICourseClient, db: Database,
                     scheduler: Scheduler, transcriber: Transcriber,
                     summarizer: Summarizer, reporter: Reporter,
                     all_lectures: list[tuple[str, str, dict]],
-                    email_items: list) -> None:
+                    deadline: float) -> None:
     """Phase 2: run each lecture through LectureRunner.
 
     Pre-schedules the first lecture's prefetch (audio + images) before
@@ -169,6 +162,8 @@ def _drive_lectures(client: ICourseClient, db: Database,
     runner.prefetch_first(first_course, str(first_lec["sub_id"]))
 
     for i, (course_id, course_title, lecture) in enumerate(all_lectures):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Stopping early to persist progress. Resume on this branch.")
         sub_id = str(lecture["sub_id"])
         next_info: tuple[str, str] | None = None
         if i + 1 < len(all_lectures):
@@ -177,17 +172,7 @@ def _drive_lectures(client: ICourseClient, db: Database,
 
         _check_session(client)
         try:
-            summary = runner.run(
-                course_id, course_title, lecture, next_info=next_info,
-            )
-            if summary:
-                email_items.append({
-                    "sub_id": sub_id,
-                    "course_title": course_title,
-                    "sub_title": lecture.get("sub_title", sub_id),
-                    "date": lecture.get("date", ""),
-                    "summary": summary,
-                })
+            runner.run(course_id, course_title, lecture, next_info=next_info)
         except Exception:
             reporter.lecture_error(sub_id)
             traceback.print_exc()
@@ -199,147 +184,114 @@ def _drive_lectures(client: ICourseClient, db: Database,
             scheduler.audio_downloader.release(sub_id)
 
 
-def _send_email(emailer: Emailer | None, db: Database, reporter: Reporter,
-                email_items: list) -> None:
-    """Append any previously-processed-but-unsent lectures, then send."""
-    unsent = db.get_unsent_lectures()
-    if unsent:
-        seen_sub_ids = {item["sub_id"] for item in email_items}
-        for row in unsent:
-            if row["sub_id"] not in seen_sub_ids:
-                email_items.append({
-                    "sub_id": row["sub_id"],
-                    "course_title": row["course_title"],
-                    "sub_title": row["sub_title"],
-                    "date": row["date"],
-                    "summary": row["summary"],
-                })
-        reporter.email_recovered_unsent(len(unsent))
-
-    if not (emailer and email_items):
-        return
-    try:
-        reporter.email_summary(len(email_items))
-        if emailer.send(email_items):
-            db.mark_emailed_batch([item["sub_id"] for item in email_items])
-        else:
-            reporter.email_failed()
-    except Exception:
-        reporter.info("[Email] Failed to send:")
-        traceback.print_exc()
+CALCULUS_ID = "37314"
+TERM_START = date(2026, 9, 7)
 
 
-def _crawl_semester_catalog(client: ICourseClient, db: Database,
-                            reporter: Reporter) -> None:
-    """Discover semesters on every run and fetch catalogs for new terms.
+def _fortnight(iso_date: str) -> int:
+    day = date.fromisoformat(iso_date)
+    index = (day - TERM_START).days // 14
+    if not 0 <= index < 8:
+        raise ValueError(f"Lecture outside fall 2026 teaching weeks: {day}")
+    return index
 
-    Compare API term names with the names stored in ``all_courses``.
-    Only terms with a successfully fetched catalog are considered known,
-    so empty or failed fetches are retried on the next run.
-    """
-    reporter.info("Discovering available semesters from API...")
-    try:
-        _check_session(client)
-        terms = client.discover_terms()
-    except Exception as e:
-        reporter.crawl_courses_failed("discovery", e)
-        return
 
-    if not terms:
-        reporter.info("No semesters found via API discovery.")
-        return
+def _mail_fortnight(db: Database, index: int) -> bool:
+    from scripts.export_course import _build_plain, _send_md_email
 
-    reporter.info(f"Found {len(terms)} semester(s): "
-                  f"{', '.join(t['name'] for t in terms)}")
+    start = TERM_START + timedelta(weeks=2 * index)
+    stop = start + timedelta(days=14)
+    rows = [dict(r) for r in db.conn.execute(
+        """SELECT l.sub_id, l.sub_title, l.date, l.summary, l.processed_at,
+                  l.emailed_at, c.title, c.teacher
+           FROM lectures l JOIN courses c ON l.course_id = c.course_id
+           WHERE l.course_id = ? AND l.date >= ? AND l.date < ?
+           ORDER BY l.date, CAST(l.sub_id AS INTEGER)""",
+        (CALCULUS_ID, start.isoformat(), stop.isoformat()),
+    )]
+    pending = [r for r in rows if not r["emailed_at"]]
+    label = f"第{index*2+1:02d}–{index*2+2:02d}周"
+    if not pending:
+        print(f"[37314] {label}: already sent or no available recordings")
+        return True
+    missing = [r["sub_id"] for r in pending if not r["processed_at"]
+               or not (r["summary"] or "").strip()]
+    if missing:
+        print(f"::warning::[37314] {label}: missing summaries for {missing}")
+        # Do not email a partial batch while failed recordings still need
+        # processing. An empty, already processed transcript is different:
+        # disclose the omission rather than blocking a whole fortnight.
+        if any(not r["processed_at"] for r in pending):
+            return False
+        pending = [r for r in pending if r["sub_id"] not in missing]
+        if not pending:
+            return False
 
-    known_terms = db.list_catalog_terms()
-    new_terms = [term for term in terms if term["name"] not in known_terms]
-    if not new_terms:
-        reporter.info("Skipping catalog crawl (no new semesters).")
-        return
-
-    for term_info in new_terms:
-        code = term_info["code"]
-        name = term_info["name"]
-        expected = term_info["count"]
-        reporter.crawl_courses_start(name)
-        t0 = time.time()
-        try:
-            _check_session(client)
-            rows = client.list_semester_courses(code)
-            if not rows:
-                reporter.info(f"  Term {name}: API returned 0 courses, skipping.")
-                continue
-            if len(rows) < expected:
-                reporter.info(
-                    f"  Term {name}: fetched {len(rows)} of {expected} courses, "
-                    "deferring catalog update until the next run."
-                )
-                continue
-            # Pass the human-readable term name (not the API code) to the
-            # DB so the frontend displays "2025-20262" instead of "25".
-            deleted, upserted = db.upsert_all_courses_for_term(name, rows)
-            reporter.crawl_courses_done(
-                name, len(rows), deleted, upserted, time.time() - t0,
-            )
-        except Exception as e:
-            reporter.crawl_courses_failed(name, e)
-            continue
-        reporter.info(f"  ({code}) → {expected} API courses, "
-                      f"{len(rows)} fetched")
-
-    reporter.info("Semester catalog crawl complete.")
+    title = pending[0]["title"]
+    dates = f"{start:%m.%d}–{stop - timedelta(days=1):%m.%d}"
+    heading = f"{title} · {label}（{dates}）"
+    data = _build_plain(heading, pending[0]["teacher"], pending).encode("utf-8")
+    if missing:
+        data += ("\n\n未生成摘要的录播 ID：" + "、".join(map(str, missing)) + "\n").encode("utf-8")
+    filename = f"微积分_37314_{label}.md"
+    _send_md_email(f"[iCourse] 微积分 37314 · {label}（{dates}）", [(data, filename)])
+    db.mark_emailed_batch([str(r["sub_id"]) for r in pending])
+    print(f"[37314] {label}: SMTP accepted {len(pending)} summaries, {len(data)} bytes")
+    return not missing
 
 
 def run():
-    """Single execution of the full pipeline."""
+    """One-off catch-up of course 37314 only, via Single Run."""
+    if os.environ.get("GITHUB_ACTIONS") == "true" and (
+        os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+        or os.environ.get("GITHUB_WORKFLOW") != "Single Run"
+    ):
+        raise RuntimeError("Use the manual Single Run workflow on this branch")
+    if config.COURSE_IDS != [CALCULUS_ID]:
+        raise ValueError("This branch only accepts course 37314")
+    if not all([config.SMTP_EMAIL, config.SMTP_PASSWORD, config.RECEIVER_EMAIL]):
+        raise RuntimeError("Missing email configuration")
+    if not Path(config.DB_PATH).is_file():
+        raise RuntimeError("Existing database unavailable. Refusing to start from scratch.")
+    # The workflow step has 350 minutes. Leave time for the final lecture
+    # and for the workflow's database deployment even on a very long course.
+    deadline = time.monotonic() + 315 * 60
     reporter = Reporter()
     reporter.run_header()
-
-    if not config.COURSE_IDS and not config.CRAWL_TERM:
-        reporter.info(
-            "No COURSE_IDS configured. Set COURSE_IDS to process lectures "
-            "or leave empty for crawl-only mode."
-        )
-        # Fall through — crawl-only mode is valid.
-
     db = Database()
-    corrected = db.sync_dates_from_sub()
-    if corrected:
-        print(f"  [Date] Synced {corrected} lecture date(s) from sub_title", flush=True)
+    client = ICourseClient(login_with_retry())
+    lectures = _enumerate_lectures(client, db, reporter)
+    count = db.conn.execute(
+        "SELECT COUNT(*) FROM lectures WHERE course_id = ?", (CALCULUS_ID,)
+    ).fetchone()[0]
+    if not count:
+        raise RuntimeError("No 37314 recordings in database. Nothing sent.")
+
+    groups = [[] for _ in range(8)]
+    for item in lectures:
+        groups[_fortnight(item[2]["date"])].append(item)
+    for row in db.conn.execute(
+        "SELECT DISTINCT date FROM lectures WHERE course_id = ? AND emailed_at IS NULL",
+        (CALCULUS_ID,),
+    ):
+        _fortnight(row[0])
+
     transcriber = Transcriber()
-    summarizer = Summarizer() if config.COURSE_IDS else None
-    emailer = Emailer() if (
-        config.SMTP_EMAIL and config.SMTP_PASSWORD
-    ) else None
-
-    vpn = login_with_retry()
-    client = ICourseClient(vpn)
-    email_items: list = []
-
-    # Discover new semesters every run; only fetch catalogs not yet stored.
-    _crawl_semester_catalog(client, db, reporter)
-
-    if not config.COURSE_IDS:
-        # Crawl-only mode: nothing to process, just persist + exit.
-        reporter.info("\n[Crawl-only mode] No COURSE_IDS — skipping lectures.")
-        reporter.run_footer()
-        return
-
+    summarizer = Summarizer()
     scheduler = Scheduler(reporter=reporter)
-
+    incomplete = []
     try:
-        all_lectures = _enumerate_lectures(client, db, reporter)
-        _drive_lectures(
-            client, db, scheduler, transcriber, summarizer, reporter,
-            all_lectures, email_items,
-        )
-
+        for i, group in enumerate(groups):
+            group.sort(key=lambda item: (item[2]["date"], int(item[2]["sub_id"])))
+            _drive_lectures(client, db, scheduler, transcriber, summarizer,
+                            reporter, group, deadline)
+            if not _mail_fortnight(db, i):
+                incomplete.append(i + 1)
     finally:
         scheduler.shutdown()
-
-    _send_email(emailer, db, reporter, email_items)
     reporter.run_footer()
+    if incomplete:
+        raise RuntimeError(f"Incomplete fortnights (1-based): {incomplete}")
 
 
 if __name__ == "__main__":
